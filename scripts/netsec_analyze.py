@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""内网网安日志解析与分析（v3）：全量基线统计 + 内网大模型精准识别"有效攻击"。
+"""内网网安日志解析：本地基线统计 + 带行号采样（供 Agent/内网大模型分析）。
 
-设计要点（相对 v2 的改进）：
-- 自动探测文件编码（UTF-8 BOM → UTF-16 BOM → UTF-8 → GBK），兼容 Windows 导出的日志/CSV；
-- 基线画像聚合覆盖前 STATS_LIMIT 行（默认 50000），行数/时间范围覆盖全量；
-  因此 --offset 分块分析时每块共享同一基线，结果可合并；
-- 采样明细每行带真实 [行号]，模型给出的证据可回原文核对；
-- 源/目标 IP 标注内网(内)/外网(外)；
-- 数值列（bytes/packets/duration 等）统计 sum/avg/max，作为数据外传等判定硬信号；
-- --out 把模型结论落盘，便于多块分析后合并；
-- 模型返回 JSON 做结构校验，缺失字段给默认值。
+本脚本只做本地预处理，**不调用任何模型**。分析由运行在"内网大模型"上的
+Agent 完成：Agent 读取脚本输出的基线画像与采样明细，按 SKILL.md 中的
+判定口径精准识别"有效攻击"。全程数据不出内网。
 
-零第三方依赖（仅标准库）。连接信息走环境变量：
-  INTRANET_LLM_BASE_URL / INTRANET_LLM_API_KEY / INTRANET_LLM_MODEL
+功能：
+- 自动探测文件编码（UTF-8 BOM → UTF-16 BOM → UTF-8 → GBK），兼容 Windows 导出日志/CSV；
+- 基线画像：源/目标 IP 频次（标注内/外网）、端口分布、字段取值分布、
+  数值列（bytes/packets/duration 等）sum/avg/max、时间范围、总行数；
+- 基线聚合覆盖前 STATS_LIMIT 行（默认 50000），行数/时间范围覆盖全量；
+- 采样明细每行带真实 [行号]，分析结论可回原文核对；
+- --offset/--limit 分块分析时各块共享同一基线，结果可合并；
+- --out 把基线画像+采样明细导出为文件，便于长文查阅。
+
+零第三方依赖（仅标准库）。
 
 用法：
   python netsec_analyze.py --file flow.csv --limit 500
-  python netsec_analyze.py --file access.log --limit 2000 --max-chars 30000 --out result.json
-  python netsec_analyze.py --file events.csv --show-only        # 只看基线画像，不调模型
+  python netsec_analyze.py --file access.log --limit 2000 --out baseline.md
+  python netsec_analyze.py --file events.csv --offset 500 --limit 500
 """
 
 import argparse
@@ -26,8 +28,6 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 from collections import Counter
 
 # 统一 stdout/stderr 为 UTF-8，避免 Windows 管道下中文乱码
@@ -36,51 +36,12 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-DEFAULT_BASE_URL = os.environ.get("INTRANET_LLM_BASE_URL", "http://127.0.0.1:8000/v1")
-DEFAULT_API_KEY = os.environ.get("INTRANET_LLM_API_KEY", "")
-DEFAULT_MODEL = os.environ.get("INTRANET_LLM_MODEL", "Qwen/Qwen3-5B-A3B")
 STATS_LIMIT = 50000  # 基线聚合统计覆盖的最大行数（全量行数/时间范围不受此限制）
 
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 PORT_RE = re.compile(r"\b:(\d{1,5})\b")
 NUM_RE = re.compile(r"^\d+(\.\d+)?$")
-
-SYSTEM_PROMPT = """你是资深网络安全分析师，负责从全量原始日志中精准识别"有效攻击"。
-
-日志是探针采集的原始流量日志（无 IPS/防火墙处置结果字段），同时混着：正常业务流量、扫描/探活等低价值噪音、以及真正有效的攻击流量。
-你的任务不是罗列所有告警，而是：
-1. 结合[基线画像]建立正常行为基线（哪些源/端口/协议/流量量是常态）；
-2. 从噪音中精准挑出"有效攻击"——真正有价值、需要人工处置的事件；
-3. 对每个有效攻击给出证据链与精确定位。
-
-价值分级标准（结合基线画像判断）：
-- 无效/低价值（噪音，应排除、不要输出）：符合基线的正常业务流量、端口扫描/探活（一源对多目标多端口、短连接低字节）、批量扫描器、广播/组播/健康检查/监控探针、已知 CDN/云回源。
-- 有效/高价值（应输出）：数据外传（内网向外部异常大量出站字节/非业务端口外联）、C2 通信（周期性小流量信标、异常外联）、横向移动（内网 IP 间异常连接、SMB/RDP/SSH 异常认证）、暴力破解（高频失败短连接）、异常协议/端口隧道（非标端口、DNS 隧道）、扫描后命中的后续传输、明显偏离基线的流量。
-
-采样明细每行以 [行号] 开头，evidence 中请尽量引用行号以便溯源。
-只输出一个 JSON 对象，不要输出任何其它文字或 Markdown 代码块。字段固定如下：
-{
-  "baseline": "正常行为基线概述（1-3 句）",
-  "effective_attacks": [
-    {
-      "severity": "critical|high|medium|low",
-      "type": "攻击类型",
-      "src": "源",
-      "dst": "目标",
-      "time": "时间或时间范围",
-      "detail": "攻击描述",
-      "evidence": ["支撑结论的日志特征/行号/字段"],
-      "value": "为什么有价值（与噪音的区别、实际影响）",
-      "recommendation": "处置建议"
-    }
-  ],
-  "noise_summary": "被排除的噪音统计与理由",
-  "iocs": {"ip": [], "domain": [], "url": [], "hash": []},
-  "conclusion": "总体结论与优先处置顺序"
-}
-如果没有有效攻击，effective_attacks 返回空数组，并在 conclusion 说明"未发现有效攻击"。
-"""
 
 
 def detect_format(path):
@@ -301,83 +262,13 @@ def format_sample(sample):
     return "\n".join("[{}] {}".format(no, text) for no, text in sample)
 
 
-def call_llm(base_url, model, api_key, text, timeout=300):
-    url = base_url.rstrip("/") + "/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
-        "temperature": 0.2,
-        "stream": False,
-    }
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = "Bearer " + api_key
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        return {"error": "HTTP {}: {}".format(e.code, e.read().decode("utf-8", "replace")[:500])}
-    except urllib.error.URLError as e:
-        return {"error": "连接失败: {}".format(e.reason)}
-
-
-def extract_json(text):
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        nl = text.find("\n")
-        if nl != -1:
-            text = text[nl + 1:]
-        if text.endswith("```"):
-            text = text[:-3]
-        text = text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            try:
-                return json.loads(text[start:end + 1])
-            except json.JSONDecodeError:
-                return None
-        return None
-
-
-def ensure_schema(parsed):
-    """保证模型返回结构稳定：缺失字段补默认值。"""
-    if not isinstance(parsed, dict):
-        return None
-    out = {
-        "baseline": parsed.get("baseline", ""),
-        "effective_attacks": parsed.get("effective_attacks") or [],
-        "noise_summary": parsed.get("noise_summary", ""),
-        "iocs": parsed.get("iocs") or {"ip": [], "domain": [], "url": [], "hash": []},
-        "conclusion": parsed.get("conclusion", ""),
-    }
-    if not isinstance(out["effective_attacks"], list):
-        out["effective_attacks"] = []
-    if not isinstance(out["iocs"], dict):
-        out["iocs"] = {"ip": [], "domain": [], "url": [], "hash": []}
-    return out
-
-
 def main():
-    ap = argparse.ArgumentParser(description="内网网安日志分析：全量基线统计 + 内网大模型精准识别有效攻击")
+    ap = argparse.ArgumentParser(description="内网网安日志解析：基线画像 + 带行号采样（供 Agent 分析）")
     ap.add_argument("--file", required=True, help="日志/CSV 文件路径")
     ap.add_argument("--limit", type=int, default=500, help="采样行数（默认 500）")
-    ap.add_argument("--max-chars", type=int, default=0, help="送模型明细的最大字符数（0=不限）")
+    ap.add_argument("--max-chars", type=int, default=0, help="采样明细最大字符数（0=不限）")
     ap.add_argument("--offset", type=int, default=0, help="采样明细跳过前 N 行（大文件分块用，基线不受影响）")
-    ap.add_argument("--out", default="", help="把模型结论写入的 JSON 文件路径（可选）")
-    ap.add_argument("--base-url", default=DEFAULT_BASE_URL, help="内网 API base URL")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="模型名")
-    ap.add_argument("--api-key", default=DEFAULT_API_KEY, help="API key（优先用环境变量）")
-    ap.add_argument("--show-only", action="store_true", help="只显示基线画像，不调用模型")
+    ap.add_argument("--out", default="", help="把基线画像+采样明细导出到文件（可选）")
     args = ap.parse_args()
 
     if not os.path.isfile(args.file):
@@ -397,42 +288,15 @@ def main():
     print("=" * 60)
     print("[基线画像]")
     print(baseline_text)
-    print("-" * 60)
-    print("[采样明细预览（带行号）]")
-    print(sample_text[:2000])
-    if len(sample_text) > 2000:
-        print("...（明细共 {} 字符，此处仅预览前 2000）".format(len(sample_text)))
+    print("=" * 60)
+    print("[采样明细（带行号，证据可溯源）]")
+    print(sample_text)
     print("=" * 60)
 
-    if args.show_only:
-        return
-
-    user_text = "[基线画像]\n" + baseline_text + "\n\n[采样明细（原始日志，行号可溯源）]\n" + sample_text
-    result = call_llm(args.base_url, args.model, args.api_key, user_text)
-
-    if isinstance(result, dict) and "error" in result:
-        print("调用失败: {}".format(result["error"]), file=sys.stderr)
-        sys.exit(1)
-
-    try:
-        content = result["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        print("返回结构异常: {}".format(json.dumps(result, ensure_ascii=False)[:1000]), file=sys.stderr)
-        sys.exit(1)
-
-    parsed = extract_json(content)
-    parsed = ensure_schema(parsed)
-    if parsed is None:
-        print("模型未返回合法 JSON，原文如下：", file=sys.stderr)
-        print(content, file=sys.stderr)
-        sys.exit(1)
-
-    print("\n===== 有效攻击分析结果（JSON） =====")
-    print(json.dumps(parsed, ensure_ascii=False, indent=2))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(parsed, f, ensure_ascii=False, indent=2)
-        print("结果已写入: {}".format(args.out))
+            f.write("# 基线画像\n" + baseline_text + "\n\n# 采样明细（带行号）\n" + sample_text + "\n")
+        print("已导出: {}".format(args.out))
 
 
 if __name__ == "__main__":
